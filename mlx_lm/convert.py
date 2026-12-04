@@ -108,6 +108,42 @@ def convert(
             " Please delete the file/directory or specify a new path to save to."
         )
 
+    # Every weight is computed once and written out, so a freed buffer is not
+    # reused: caching them keeps most of the model in memory until the end.
+    cache_limit = mx.set_cache_limit(0)
+    try:
+        _convert(
+            hf_path,
+            mlx_path,
+            quantize,
+            q_group_size,
+            q_bits,
+            q_mode,
+            dtype,
+            upload_repo,
+            revision,
+            dequantize,
+            quant_predicate,
+            trust_remote_code,
+        )
+    finally:
+        mx.set_cache_limit(cache_limit)
+
+
+def _convert(
+    hf_path,
+    mlx_path,
+    quantize,
+    q_group_size,
+    q_bits,
+    q_mode,
+    dtype,
+    upload_repo,
+    revision,
+    dequantize,
+    quant_predicate,
+    trust_remote_code,
+):
     print("[INFO] Loading")
     model, tokenizer, config = load(
         hf_path,

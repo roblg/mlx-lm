@@ -23,7 +23,7 @@ def full_argmax(ids, out):
 for prompt in PROMPTS:
     ids = tok.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True)
     base, _ = baseline(model, tok, ids, 256)
-    spec, _ = mtp_generate(model, ids, 256, eos)
+    spec, _ = mtp_generate(model, ids, 256, eos, num_draft=int(sys.argv[2]) if len(sys.argv) > 2 else 1)
     ab, _ = full_argmax(ids, base)
     asp, _ = full_argmax(ids, spec)
     sb = sum(a == b for a, b in zip(ab, base)) / len(base)

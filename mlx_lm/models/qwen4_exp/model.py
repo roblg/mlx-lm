@@ -1,7 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import mlx.core as mx
@@ -17,6 +17,7 @@ from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs, VisionArgs
 from mlx_lm.models.qwen4_exp.layers import (
     DecoderLayer,
     GatedResidual,
+    RMSNorm,
     image_positions,
 )
 from mlx_lm.models.qwen4_exp.vision import VisionModel
@@ -83,7 +84,8 @@ class Qwen4ExpModel(nn.Module):
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
         deltas: mx.array | None = None,
-    ) -> mx.array:
+        return_hidden: bool = False,
+    ) -> mx.array | tuple[mx.array, mx.array]:
         h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
         if cache is None:
             cache = [None] * len(self.layers)
@@ -108,6 +110,8 @@ class Qwen4ExpModel(nn.Module):
             h = layer(
                 h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions
             )
+        if return_hidden:
+            return self.hyper_connection_mixer(h), h
         return self.hyper_connection_mixer(h)
 
     def position_state(self, cache: list[Any] | None) -> ArraysCache | None:
@@ -116,6 +120,58 @@ class Qwen4ExpModel(nn.Module):
         if "vision_tower" not in self:
             return None
         return cache[self.first_attention][2]
+
+
+class MTP(nn.Module):
+    """The multi-token prediction head.
+
+    At position i it takes the main model's hyper-connection streams at i and
+    the embedding of token i + 1, and predicts token i + 2. The fusion follows
+    SGLang's Qwen4-Exp MTP: `fc_hidden` maps each stream and the mapped
+    embedding is added to all of them. It shares the embedding and the LM head
+    with the main model.
+    """
+
+    def __init__(self, args: TextArgs):
+        super().__init__()
+        self.hc = args.hc_count
+        self.d = args.hidden_size
+        layer_args = replace(
+            args,
+            num_hidden_layers=args.mtp_num_hidden_layers,
+            layer_types=["full_attention"] * args.mtp_num_hidden_layers,
+            ple_layer_ids=[],
+        )
+        self.pre_fc_norm_embedding = RMSNorm(self.d, eps=args.rms_norm_eps)
+        self.pre_fc_norm_hidden = RMSNorm(self.hc * self.d, eps=args.rms_norm_eps)
+        self.fc_embedding = nn.Linear(self.d, self.d, bias=False)
+        self.fc_hidden = nn.Linear(self.d, self.d, bias=False)
+        self.layers = [
+            DecoderLayer(layer_args, layer_idx=i)
+            for i in range(args.mtp_num_hidden_layers)
+        ]
+        self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        embeddings: mx.array,
+        ids: mx.array,
+        cache: list[Any] | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """The mixed output [B, S, D] and the streams [B, S, hc * D]."""
+        if cache is None:
+            cache = [None] * len(self.layers)
+        e = self.fc_embedding(self.pre_fc_norm_embedding(embeddings))
+        h = self.pre_fc_norm_hidden(hidden)
+        h = self.fc_hidden(h.reshape(*h.shape[:-1], self.hc, self.d))
+        h = (h + e[..., None, :]).reshape(hidden.shape)
+        mask = create_attention_mask(
+            e, cache=cache[0][0] if cache[0] is not None else None
+        )
+        for layer, c in zip(self.layers, cache, strict=True):
+            h = layer(h, mask=mask, conv_mask=None, cache=c, ids=ids)
+        return self.hyper_connection_mixer(h), h
 
 
 class Model(nn.Module):
@@ -128,7 +184,36 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(
                 args.text.hidden_size, args.text.vocab_size, bias=False
             )
+        if args.text.mtp_num_hidden_layers > 0:
+            self.mtp = MTP(args.text)
         self._image_prompt = None
+
+    def logits(self, h: mx.array) -> mx.array:
+        if self.args.text.tie_word_embeddings:
+            return self.model.embed_tokens.as_linear(h)
+        return self.lm_head(h)
+
+    def forward_with_hidden(
+        self, inputs: mx.array, cache: list[Any] | None = None
+    ) -> tuple[mx.array, mx.array]:
+        """Text-only forward: the logits and the hyper-connection streams."""
+        out, hidden = self.model(inputs, cache, return_hidden=True)
+        return self.logits(out), hidden
+
+    def mtp_forward(
+        self,
+        hidden: mx.array,
+        next_ids: mx.array,
+        cache: list[Any] | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Logits for the token after `next_ids`, and the MTP streams."""
+        out, streams = self.mtp(
+            hidden, self.model.embed_tokens(next_ids), next_ids, cache
+        )
+        return self.logits(out), streams
+
+    def make_mtp_cache(self) -> list[Any]:
+        return [CacheList(KVCache(), KVCache()) for _ in self.mtp.layers]
 
     def __call__(
         self,

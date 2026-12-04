@@ -46,6 +46,8 @@ class TextArgs(BaseModelArgs):
     ple_layer_ids: list[int]
     # Optional, with the reference's defaults. config.json has no `seed` (n-gram hash).
     ple_conv_kernel_size: int = 4
+    # The multi-token prediction head: one decoder layer after the main model.
+    mtp_num_hidden_layers: int = 0
     seed: int = 1234
     layer_types: list[str] = field(default_factory=list)
     full_attention_interval: int = 4

@@ -48,6 +48,30 @@ def spec_bench(per_category=10):
     return out
 
 
+def long_prompts(tok, n, target_tokens):
+    """`n` long-context prompts of about `target_tokens` tokens: Spec-Bench
+    summarization, RAG and QA prompts stacked as numbered tasks, of which the
+    model is asked to answer only the last. Earlier tasks are long context."""
+    pool = []
+    for line in open(DATA / "spec_bench.jsonl"):
+        row = json.loads(line)
+        if row["category"] in ("summarization", "rag", "qa"):
+            pool.append(row["turns"][0])
+    out, j = [], 0
+    for i in range(n):
+        parts, size = [], 0
+        while size < target_tokens:
+            text = pool[j % len(pool)]
+            j += 1
+            parts.append(text)
+            size += len(tok.encode(text))
+        body = "\n\n".join(f"### Task {k + 1}\n{t}" for k, t in enumerate(parts))
+        prompt = (f"Below are {len(parts)} tasks. Read them all, but answer only "
+                  f"Task {len(parts)}.\n\n{body}")
+        out.append({"id": f"long{i}", "category": f"long{target_tokens // 1000}k", "prompt": prompt})
+    return out
+
+
 def chat_ids(tok, prompt, effort=None):
     # mlx-lm's wrapper passes enable_thinking=True, which conflicts with effort "off".
     kw = {} if effort is None else {"reasoning_effort": effort, "enable_thinking": effort != "off"}

@@ -6,7 +6,10 @@
   other    everything else that is quantized (attention, deltanet, shared
            expert, embeddings, LM head, MTP head): small, read in full every token
 
-A width of 16 leaves that kind unquantized (bf16). The MoE router and the
+Each width is a spec: "6" (affine, --group-size), "4g32" (affine, group 32),
+"mxfp4" / "nvfp4" / "mxfp8" (those modes with their own group sizes), or 16 to
+leave that kind unquantized (bf16). --expert-layers overrides the experts'
+spec for a range of layers, e.g. "0-4=6,35-39=6". The MoE router and the
 vision tower always stay unquantized, as in the model's own
 quant_predicate.
 
@@ -19,16 +22,34 @@ from collections import Counter
 
 from mlx_lm.convert import convert
 
+MODES = {"mxfp4": (4, 32), "nvfp4": (4, 16), "mxfp8": (8, 32)}
+
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--hf-path", required=True)
     p.add_argument("--mlx-path", required=True)
-    p.add_argument("--experts", type=int, default=6)
-    p.add_argument("--ngram", type=int, default=6)
-    p.add_argument("--other", type=int, default=8)
+    p.add_argument("--experts", default="6")
+    p.add_argument("--ngram", default="6")
+    p.add_argument("--other", default="8")
+    p.add_argument("--expert-layers", default="", help='e.g. "0-4=6,35-39=6"')
     p.add_argument("--group-size", type=int, default=64)
     args = p.parse_args()
+
+    def params(spec):
+        if spec in MODES:
+            bits, gs = MODES[spec]
+            return {"group_size": gs, "bits": bits, "mode": spec}
+        bits, _, gs = spec.partition("g")
+        if int(bits) >= 16:
+            return False  # leave unquantized (bf16)
+        return {"group_size": int(gs or args.group_size), "bits": int(bits), "mode": "affine"}
+
+    overrides = []
+    for item in filter(None, args.expert_layers.split(",")):
+        rng, spec = item.split("=")
+        lo, _, hi = rng.partition("-")
+        overrides.append((int(lo), int(hi or lo), spec))
 
     counts = Counter()
 
@@ -41,13 +62,17 @@ def main():
             kind = "ngram"
         else:
             kind = "other"
-        counts[kind] += 1
-        if getattr(args, kind) >= 16:
-            return False  # leave unquantized (bf16)
-        return {"group_size": args.group_size, "bits": getattr(args, kind), "mode": "affine"}
+        spec = getattr(args, kind)
+        if kind == "experts" and path.startswith("model.layers."):  # not the MTP head's
+            layer = int(path.split(".")[2])
+            for lo, hi, s in overrides:
+                if lo <= layer <= hi:
+                    spec = s
+        counts[f"{kind}:{spec}"] += 1
+        return params(spec)
 
     convert(args.hf_path, args.mlx_path, quantize=True, q_group_size=args.group_size,
-            q_bits=args.experts, quant_predicate=predicate, trust_remote_code=True)
+            q_bits=6, quant_predicate=predicate, trust_remote_code=True)
     print("quantized modules:", dict(counts))
 
 

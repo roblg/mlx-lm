@@ -18,7 +18,7 @@ import numpy as np
 
 from mlx_lm import stream_generate
 
-from common import chat_ids, load_model, log, response_logits, spec_bench
+from common import chat_ids, load_model, log, long_prompts, response_logits, spec_bench
 
 
 def main():
@@ -28,6 +28,9 @@ def main():
     p.add_argument("--per-category", type=int, default=10)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--top-k", type=int, default=128)
+    p.add_argument("--long-tokens", type=int, default=0,
+                   help="instead of Spec-Bench prompts, --long-n stacked prompts of this many tokens")
+    p.add_argument("--long-n", type=int, default=20)
     args = p.parse_args()
 
     out = Path(args.out)
@@ -35,7 +38,9 @@ def main():
     model, tok = load_model(args.model)
     samples, idx, logp = [], [], []
     t0 = time.time()
-    for n, s in enumerate(spec_bench(args.per_category)):
+    prompts = (long_prompts(tok, args.long_n, args.long_tokens) if args.long_tokens
+               else spec_bench(args.per_category))
+    for n, s in enumerate(prompts):
         effort = None if n % 2 == 0 else "off"
         ids = chat_ids(tok, s["prompt"], effort)
         resp = [r.token for r in stream_generate(model, tok, ids, max_tokens=args.max_tokens)]

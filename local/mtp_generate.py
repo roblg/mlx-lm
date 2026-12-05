@@ -273,12 +273,7 @@ def main():
                    choices=list(DECODERS))
     p.add_argument("--repeats", type=int, default=3,
                    help="interleaved runs per configuration; medians reported")
-    p.add_argument("--fuse", action="store_true", help="apply local/fuse.py")
     args = p.parse_args()
-    if args.fuse:
-        import fuse
-
-        fuse.apply()
 
     model, tok = load(args.model, tokenizer_config={"trust_remote_code": True})
     eos = set(tok.eos_token_ids)

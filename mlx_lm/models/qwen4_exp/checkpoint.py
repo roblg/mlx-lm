@@ -29,6 +29,7 @@ _NGRAM_CONSTANTS = (
 )
 
 _NGRAM_SHARD_RE = re.compile(r"\.ngram_embedding\.shard_(\d+)\.")
+_NGRAM_HEAD_RE = re.compile(r"\d+\.weight")
 
 _EXPERT_RE = re.compile(
     r"(.*\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight"
@@ -73,22 +74,6 @@ def _merge_linears(
             weights[f"{target}.{name}"] = mx.concatenate(
                 [weights.pop(k) for k in keys], axis=-2
             )
-
-
-def _split_rows(shards: list[mx.array], sizes: list[int]) -> list[mx.array]:
-    """Split a table stored as equal row shards into tables of `sizes` rows."""
-    rows = shards[0].shape[0]
-    tables, start = [], 0
-    for size in sizes:
-        end = start + size
-        first, last = start // rows, (end - 1) // rows
-        pieces = [
-            s[max(start - i * rows, 0) : min(end - i * rows, rows)]
-            for i, s in enumerate(shards[first : last + 1], first)
-        ]
-        tables.append(mx.concatenate(pieces))
-        start = end
-    return tables
 
 
 def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
@@ -186,17 +171,34 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         down = p + "input_mix_weight_down"
         _merge_linears(out, [down, p + "block_inject_weight"], target=down)
 
-    # The checkpoint has equal row shards; the model keeps one table per head.
+    # The model keeps every head's n-gram table in one (`NGramTable`). The
+    # source has equal row shards (the last padded); an older MLX conversion
+    # has one table per head. Either concatenates to the merged table, with
+    # scales and biases by the same rows when quantized.
     for k in [k for k in out if k.endswith("ngram_embedding.shards.0.weight")]:
         p = k[: -len("shards.0.weight")]
         n = sum(q.startswith(p + "shards.") and q.endswith(".weight") for q in out)
         layer = int(k.split(".layers.")[1].split(".")[0])
-        sizes = model.model.layers[layer].ple.ple_embedding.head_vocab_sizes
-        # A quantized table splits its scales and biases by the same rows.
+        table = model.model.layers[layer].ple.ple_embedding.ngram_embedding
+        rows = table.weight.shape[0]
         for name in ("weight", "scales", "biases"):
             if f"{p}shards.0.{name}" in out:
                 shards = [out.pop(f"{p}shards.{i}.{name}") for i in range(n)]
-                for h, table in enumerate(_split_rows(shards, sizes)):
-                    out[f"{p}{h}.{name}"] = table
+                out[f"{p}{name}"] = mx.concatenate(shards)[:rows]
+                if name == "weight" and mx.issubdtype(shards[0].dtype, mx.floating):
+                    # Quantizing works piece by piece (`NGramTable.to_quantized`).
+                    table._parts = shards
+    for k in [k for k in out if k.endswith("ngram_embedding.0.weight")]:
+        p = k[: -len("0.weight")]
+        n = sum(
+            _NGRAM_HEAD_RE.fullmatch(q[len(p) :]) is not None
+            for q in out
+            if q.startswith(p)
+        )
+        for name in ("weight", "scales", "biases"):
+            if f"{p}0.{name}" in out:
+                out[f"{p}{name}"] = mx.concatenate(
+                    [out.pop(f"{p}{h}.{name}") for h in range(n)]
+                )
 
     return out

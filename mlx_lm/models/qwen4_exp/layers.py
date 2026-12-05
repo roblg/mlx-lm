@@ -28,6 +28,7 @@ __all__ = [
     "RMSNormGated",
     "SparseMoeBlock",
     "image_positions",
+    "rewind_steps",
 ]
 
 # splitmix64 and n-gram hash constants.
@@ -59,6 +60,24 @@ class RMSNorm(nn.Module):
         x = x.reshape(*shape[:-1], -1, self.group_size)
         x = mx.fast.rms_norm(x, None, eps=self.eps).reshape(shape)
         return x * self.weight
+
+
+def _record(cache: Any, slot: int, kind: str, value: Any, n: int = 0) -> None:
+    """With `cache.steps` set (a dict), keep what gives this slot's state after
+    each new token: a window over `value`, or one state per token."""
+    steps = getattr(cache, "steps", None)
+    if steps is not None:
+        steps[slot] = (kind, value, n)
+
+
+def rewind_steps(cache: Any, kept: int) -> None:
+    """Set each recorded slot to its state after the first `kept` new tokens."""
+    for slot, (kind, value, n) in cache.steps.items():
+        if kind == "window":
+            cache[slot] = value[:, kept : kept + n]
+        else:
+            cache[slot] = value[kept - 1]
+    cache.steps = None
 
 
 def _keep_last(x: mx.array, *, n: int, lengths: mx.array | None) -> mx.array:
@@ -219,6 +238,7 @@ class GatedDeltaNet(nn.Module):
         if cache is not None:
             n_keep = self.conv_kernel_size - 1
             cache[0] = _keep_last(conv_input, n=n_keep, lengths=cache.lengths)
+            _record(cache, 0, "window", conv_input, n_keep)
         conv_out = nn.silu(self.conv1d(conv_input))
 
         q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
@@ -229,18 +249,38 @@ class GatedDeltaNet(nn.Module):
         q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
 
         state = cache[1] if cache is not None else None
-        out, state = gated_delta_update(
-            q,
-            k,
-            v,
-            a=a,
-            b=b,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            state=state,
-            mask=mask,
-            use_kernel=not self.training,
-        )
+        if getattr(cache, "steps", None) is not None and mask is None:
+            # One step at a time, keeping the state after each token.
+            outs, states = [], []
+            for t in range(S):
+                o, state = gated_delta_update(
+                    q[:, t : t + 1],
+                    k[:, t : t + 1],
+                    v[:, t : t + 1],
+                    a=a[:, t : t + 1],
+                    b=b[:, t : t + 1],
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    state=state,
+                    use_kernel=not self.training,
+                )
+                outs.append(o)
+                states.append(state)
+            out = mx.concatenate(outs, axis=1)
+            _record(cache, 1, "states", states)
+        else:
+            out, state = gated_delta_update(
+                q,
+                k,
+                v,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                state=state,
+                mask=mask,
+                use_kernel=not self.training,
+            )
         if cache is not None:
             cache[1] = state
             cache.advance(S)
@@ -692,6 +732,8 @@ class NGramEmbedding(nn.Module):
         history = mx.concatenate([prev, ids], axis=1)
         if cache is not None:
             cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+            if getattr(cache, "steps", None) is not None:
+                _record(cache, 3, "window", history ^ eos, n - 1)
 
         tokens = self._ngram_tokens(history.astype(mx.int64))
 
@@ -784,6 +826,7 @@ class PLELayer(nn.Module):
         full = mx.concatenate([state, x], axis=1)
         if cache is not None:
             cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
+            _record(cache, 2, "window", full, n)
         return nn.silu(self.conv1d(full))
 
 

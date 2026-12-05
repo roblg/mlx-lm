@@ -10,6 +10,7 @@ prompts and checks the tokens match.
 """
 
 import argparse
+import statistics
 import time
 
 import mlx.core as mx
@@ -47,13 +48,28 @@ def rewind(cache, kept, fed):
             c.trim(fed - kept)
 
 
-def mtp_generate(model, prompt, max_tokens, eos, num_draft=1, prefill_step=2048):
-    cache = make_prompt_cache(model)
-    mcache = model.make_mtp_cache()
-    x = mx.array(prompt)[None]
+class Clock:
+    """Wall time split into waiting on the GPU (`wait`) and the rest (host)."""
 
-    # Prefill the main model in chunks, then the MTP over the same positions
-    # with the token after each one.
+    def __init__(self):
+        self.wait = 0.0
+
+    def sync(self, *arrays):
+        t = time.perf_counter()
+        mx.eval(*arrays)
+        self.wait += time.perf_counter() - t
+
+    def read(self, x):
+        t = time.perf_counter()
+        v = x.tolist()
+        self.wait += time.perf_counter() - t
+        return v
+
+
+def _prefill(model, prompt, cache, mcache, prefill_step):
+    """Prefill the main model in chunks, then the MTP over the same positions
+    with the token after each one."""
+    x = mx.array(prompt)[None]
     hidden_parts = []
     for s in range(0, x.shape[1], prefill_step):
         logits, h = model.forward_with_hidden(x[:, s : s + prefill_step], cache)
@@ -66,61 +82,173 @@ def mtp_generate(model, prompt, max_tokens, eos, num_draft=1, prefill_step=2048)
         mlog, mstreams = model.mtp_forward(
             hidden[:, s : s + prefill_step], next_ids[:, s : s + prefill_step], mcache
         )
+    return y, mlog[:, -1], mstreams[:, -1:]
 
-    def draft(mlog, mstreams):
-        """num_draft tokens: the first from the last real MTP position, the rest
-        by feeding the MTP its own streams and draft (speculative MTP entries)."""
+
+def _chain(model, d, streams, mcache, num_draft):
+    """Drafts 2..num_draft: feed the MTP its own streams and last draft
+    (speculative MTP entries, trimmed next round). `d` has shape [1, 1]."""
+    ds = [d]
+    for _ in range(num_draft - 1):
+        mlog, streams = model.mtp_forward(streams, d, mcache)
         d = mlog[:, -1:].argmax(-1)
-        ds = [d]
-        for _ in range(num_draft - 1):
-            mlog, mstreams = model.mtp_forward(mstreams[:, -1:], d, mcache)
-            d = mlog[:, -1:].argmax(-1)
-            ds.append(d)
-        return mx.concatenate(ds, axis=1)[0]
+        ds.append(d)
+    return mx.concatenate(ds, axis=1)[0]
 
-    ds = draft(mlog, mstreams)
+
+def _stats(out, rounds, fed, accept_at, toc, clock):
+    return {
+        "tps": (len(out) - 1) / toc,
+        "accept_at": [c / max(rounds, 1) for c in accept_at],
+        "tokens_per_round": (len(out) - 1) / max(rounds, 1),
+        "fed_per_round": fed / max(rounds, 1),
+        "ms_per_round": 1e3 * toc / max(rounds, 1),
+        "wait_ms_per_round": 1e3 * clock.wait / max(rounds, 1),
+    }
+
+
+def _finish(out, max_tokens, eos):
+    out = out[:max_tokens]
+    if any(t in eos for t in out):
+        out = out[: next(i for i, t in enumerate(out) if t in eos) + 1]
+    return out
+
+
+def mtp_generate(model, prompt, max_tokens, eos, num_draft=1, prefill_step=2048):
+    """Two syncs a round: verify, then (after the MTP catches up on the
+    accepted positions) the next drafts."""
+    cache = make_prompt_cache(model)
+    mcache = model.make_mtp_cache()
+    y, mlog, mstreams = _prefill(model, prompt, cache, mcache, prefill_step)
+    ds = _chain(model, mlog.argmax(-1)[:, None], mstreams, mcache, num_draft)
     mx.eval(y, ds)
     out = [y.item()]
-    rounds = fed = drafted_ok = 0
+    rounds = fed = 0
     accept_at = [0] * num_draft
+    clock = Clock()
     tic = time.perf_counter()
     while len(out) < max_tokens and out[-1] not in eos:
-        m = 0
+        clock.sync(ds)
         ds = ds.tolist()
         inputs = mx.array([[out[-1]] + ds])
         capture(cache)
         logits, h = model.forward_with_hidden(inputs, cache)
         g = logits[0].argmax(-1)
-        mx.eval(g, h)
+        clock.sync(g, h)
         rounds += 1
         fed += inputs.shape[1]
         g = g.tolist()
         a = 0
-        while a < num_draft and g[m + a] == ds[a]:
+        while a < num_draft and g[a] == ds[a]:
             accept_at[a] += 1
             a += 1
-        drafted_ok += a
-        emitted = ds[:a] + [g[m + a]]
+        emitted = ds[:a] + [g[a]]
         out += emitted
         # Drop the speculative MTP entries, then add the real positions.
         for c in mcache:
             c.trim(num_draft - 1)
-        mlog, mstreams = model.mtp_forward(
-            h[:, m : m + a + 1], mx.array([emitted]), mcache
-        )
+        mlog, mstreams = model.mtp_forward(h[:, : a + 1], mx.array([emitted]), mcache)
         rewind(cache, a + 1, inputs.shape[1])
-        ds = draft(mlog, mstreams)
+        ds = _chain(model, mlog[:, -1:].argmax(-1), mstreams[:, -1:], mcache, num_draft)
     mx.eval(ds)
     toc = time.perf_counter() - tic
-    out = out[:max_tokens]
-    if any(t in eos for t in out):
-        out = out[: next(i for i, t in enumerate(out) if t in eos) + 1]
-    return out, {
-        "tps": (len(out) - 1) / toc,
-        "accept_at": [c / max(rounds, 1) for c in accept_at],
-        "tokens_per_round": (len(out) - 1) / max(rounds, 1),
-        "fed_per_round": fed / max(rounds, 1),
-    }
+    out = _finish(out, max_tokens, eos)
+    return out, _stats(out, rounds, fed, accept_at, toc, clock)
+
+
+def mtp_generate_fused(model, prompt, max_tokens, eos, num_draft=1, prefill_step=2048):
+    """One sync a round.
+
+    The tokens a round emits are always the main model's own argmax g[:a+1]
+    (accepted drafts equal it), so the MTP can run over every fed position
+    with g as its next ids in the same graph as the verification. Positions
+    after a are wrong and trimmed once a is known. The drafts stay on the GPU
+    and go straight into the next round's input.
+    """
+    cache = make_prompt_cache(model)
+    mcache = model.make_mtp_cache()
+    y, mlog, mstreams = _prefill(model, prompt, cache, mcache, prefill_step)
+    ds = _chain(model, mlog.argmax(-1)[:, None], mstreams, mcache, num_draft)
+    mx.eval(y, ds)
+    out = [y.item()]
+    last = y
+    rounds = fed = 0
+    accept_at = [0] * num_draft
+    clock = Clock()
+    tic = time.perf_counter()
+    while len(out) < max_tokens and out[-1] not in eos:
+        inputs = mx.concatenate([last, ds])[None]
+        capture(cache)
+        logits, h = model.forward_with_hidden(inputs, cache)
+        g = logits[0].argmax(-1)
+        ok = mx.cumprod((g[:num_draft] == ds).astype(mx.int32))
+        for c in mcache:
+            c.trim(num_draft - 1)
+        mlog, mstreams = model.mtp_forward(h, g[None], mcache)
+        firsts = mlog[0].argmax(-1)
+        clock.sync(g, ok, firsts, mstreams)
+        rounds += 1
+        fed += num_draft + 1
+        ok = ok.tolist()
+        a = sum(ok)
+        for i in range(a):
+            accept_at[i] += 1
+        out += g[: a + 1].tolist()
+        for c in mcache:
+            c.trim(num_draft - a)
+        rewind(cache, a + 1, num_draft + 1)
+        last = g[a : a + 1]
+        ds = _chain(model, firsts[a : a + 1][None], mstreams[:, a : a + 1], mcache, num_draft)
+    toc = time.perf_counter() - tic
+    out = _finish(out, max_tokens, eos)
+    return out, _stats(out, rounds, fed, accept_at, toc, clock)
+
+
+def mtp_generate_overlap(model, prompt, max_tokens, eos, num_draft=1, prefill_step=2048):
+    """The fused round, but the host waits only for the verification.
+
+    The MTP pass is queued right behind the verification, so it runs on the
+    GPU while the host reads the acceptance and builds the next round's graph.
+    The MTP graph itself is built while the verification runs.
+    """
+    cache = make_prompt_cache(model)
+    mcache = model.make_mtp_cache()
+    y, mlog, mstreams = _prefill(model, prompt, cache, mcache, prefill_step)
+    ds = _chain(model, mlog.argmax(-1)[:, None], mstreams, mcache, num_draft)
+    mx.eval(y, ds)
+    out = [y.item()]
+    last = y
+    rounds = fed = 0
+    accept_at = [0] * num_draft
+    clock = Clock()
+    tic = time.perf_counter()
+    while len(out) < max_tokens and out[-1] not in eos:
+        inputs = mx.concatenate([last, ds])[None]
+        capture(cache)
+        logits, h = model.forward_with_hidden(inputs, cache)
+        g = logits[0].argmax(-1)
+        ok = mx.cumprod((g[:num_draft] == ds).astype(mx.int32))
+        mx.async_eval(g, ok)
+        for c in mcache:
+            c.trim(num_draft - 1)
+        mlog, mstreams = model.mtp_forward(h, g[None], mcache)
+        firsts = mlog[0].argmax(-1)
+        mx.async_eval(firsts, mstreams)
+        clock.sync(g, ok)
+        rounds += 1
+        fed += num_draft + 1
+        a = sum(clock.read(ok))
+        for i in range(a):
+            accept_at[i] += 1
+        out += g[: a + 1].tolist()
+        for c in mcache:
+            c.trim(num_draft - a)
+        rewind(cache, a + 1, num_draft + 1)
+        last = g[a : a + 1]
+        ds = _chain(model, firsts[a : a + 1][None], mstreams[:, a : a + 1], mcache, num_draft)
+    toc = time.perf_counter() - tic
+    out = _finish(out, max_tokens, eos)
+    return out, _stats(out, rounds, fed, accept_at, toc, clock)
 
 
 def baseline(model, tok, prompt, max_tokens):
@@ -136,35 +264,59 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--num-draft", type=int, nargs="+", default=[1, 2])
+    p.add_argument("--decoder", nargs="+", default=["two", "fused"],
+                   choices=list(DECODERS))
+    p.add_argument("--repeats", type=int, default=3,
+                   help="interleaved runs per configuration; medians reported")
     args = p.parse_args()
 
     model, tok = load(args.model, tokenizer_config={"trust_remote_code": True})
     eos = set(tok.eos_token_ids)
+    configs = [(d, k) for d in args.decoder for k in args.num_draft]
 
-    # Warm up both paths.
+    # Warm up every path.
     warm = tok.apply_chat_template([{"role": "user", "content": "Hi"}], add_generation_prompt=True)
     baseline(model, tok, warm, 16)
-    for k in args.num_draft:
-        mtp_generate(model, warm, 16, eos, num_draft=k)
+    for d, k in configs:
+        DECODERS[d](model, warm, 16, eos, num_draft=k)
 
+    med = statistics.median
     for prompt in PROMPTS:
         ids = tok.apply_chat_template(
             [{"role": "user", "content": prompt}], add_generation_prompt=True
         )
-        base, base_tps = baseline(model, tok, ids, args.max_tokens)
-        print(f"{prompt[:40]}\n  base   {base_tps:6.1f} tok/s")
-        for k in args.num_draft:
-            spec, stats = mtp_generate(model, ids, args.max_tokens, eos, num_draft=k)
+        base_tps, runs, base = [], {c: [] for c in configs}, None
+        for _ in range(args.repeats):
+            base, tps = baseline(model, tok, ids, args.max_tokens)
+            base_tps.append(tps)
+            for d, k in configs:
+                runs[d, k].append(DECODERS[d](model, ids, args.max_tokens, eos, num_draft=k))
+        b = med(base_tps)
+        print(f"{prompt[:40]}\n  base        {b:6.1f} tok/s  "
+              f"(runs {' '.join(f'{t:.1f}' for t in base_tps)})")
+        for (d, k), rs in runs.items():
+            spec = rs[-1][0]
+            st = {key: med(r[1][key] for r in rs) for key in
+                  ("tps", "tokens_per_round", "ms_per_round", "wait_ms_per_round")}
+            accept = "/".join(f"{x:.2f}" for x in rs[-1][1]["accept_at"])
             same = next(
-                (i for i, (a, b) in enumerate(zip(base, spec)) if a != b),
+                (i for i, (x, y) in enumerate(zip(base, spec)) if x != y),
                 min(len(base), len(spec)),
             )
-            accept = "/".join(f"{x:.2f}" for x in stats["accept_at"])
+            host = st["ms_per_round"] - st["wait_ms_per_round"]
             print(
-                f"  k={k}    {stats['tps']:6.1f} tok/s ({stats['tps'] / base_tps:.2f}x)"
-                f"  accept@pos {accept}  tok/round {stats['tokens_per_round']:.2f}"
-                f"  fed/round {stats['fed_per_round']:.2f}  identical {same}/{len(base)}"
+                f"  {d:7s} k={k}  {st['tps']:6.1f} tok/s ({st['tps'] / b:.2f}x)"
+                f"  accept {accept}  tok/round {st['tokens_per_round']:.2f}"
+                f"  ms/round {st['ms_per_round']:.1f} (host {host:.1f})"
+                f"  identical {same}/{len(base)}"
             )
+
+
+DECODERS = {
+    "two": mtp_generate,
+    "fused": mtp_generate_fused,
+    "overlap": mtp_generate_overlap,
+}
 
 if __name__ == "__main__":
     main()

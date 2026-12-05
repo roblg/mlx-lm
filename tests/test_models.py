@@ -896,6 +896,27 @@ class TestModels(unittest.TestCase):
         self.assertEqual(set(ref.sanitize(weights)), set(weights))
         r = args.text.hc_lowrank
         sizes = ref.model.layers[1].ple.ple_embedding.head_vocab_sizes
+        # The model's merged projections, as the checkpoints store them apart.
+        t = args.text
+        kv = t.num_key_value_heads * t.head_dim
+        merged = {
+            "linear_attn.in_proj": [
+                2 * t.linear_num_key_heads * t.linear_key_head_dim
+                + t.linear_num_value_heads * t.linear_value_head_dim,
+                t.linear_num_value_heads * t.linear_value_head_dim,
+                t.linear_num_value_heads,
+                t.linear_num_value_heads,
+            ],
+            "self_attn.in_proj": [
+                2 * t.num_attention_heads * t.head_dim,
+                kv,
+                kv,
+                (t.indexer_n_heads + t.indexer_kv_heads) * t.indexer_head_dim,
+            ],
+            "mlp.shared_expert.in_proj": [t.shared_expert_intermediate_size] * 2
+            + [1],
+            "mlp.switch_mlp.gate_up_proj": [t.moe_intermediate_size] * 2,
+        }
         layouts = [
             ("model.language_model.", True, "shard_"),  # HF
             ("language_model.model.", True, "shards."),  # mlx-vlm
@@ -909,6 +930,15 @@ class TestModels(unittest.TestCase):
                 if raw and k.endswith(qwen4_exp.checkpoint._FOLD_ONE):
                     v = v - 1
                 ckpt[k.replace("model.", pre, 1)] = v
+            for target, parts in qwen4_exp.checkpoint._MERGES:
+                split = list(itertools.accumulate(merged[target][:-1]))
+                for k in [k for k in ckpt if k.endswith(f".{target}.weight")]:
+                    p = k[: -len("weight")]
+                    for name in ("weight", "scales", "biases"):
+                        pieces = mx.split(ckpt.pop(p + name), split, axis=-2)
+                        for part, piece in zip(parts, pieces):
+                            q = p[: -len(target) - 1] + part
+                            ckpt[f"{q}.{name}"] = piece
             for k in [k for k in ckpt if k.endswith("input_mix_weight_down.weight")]:
                 p = k[: -len("weight")]
                 inject = p.replace("input_mix_weight_down", "block_inject_weight")
@@ -938,6 +968,17 @@ class TestModels(unittest.TestCase):
             self.assertEqual(set(out), set(weights))
             for k, v in weights.items():
                 self.assertTrue(mx.array_equal(out[k], v), (pre, k))
+
+        # Merged parts must share their quantization.
+        w = dict(weights)
+        p = "model.layers.0.mlp.shared_expert."
+        h = args.text.shared_expert_intermediate_size
+        w[p + "gate_proj.weight"], w[p + "up_proj.weight"], _ = mx.split(
+            w.pop(p + "in_proj.weight"), [h, 2 * h], axis=-2
+        )
+        w["model.layers.0.mlp.shared_expert_gate.weight"] = mx.zeros((1, 32))
+        with self.assertRaises(ValueError):
+            ref.sanitize(w)
 
         # Quantizing the merged n-gram table from the source's row shards, piece
         # by piece, matches quantizing the whole table.

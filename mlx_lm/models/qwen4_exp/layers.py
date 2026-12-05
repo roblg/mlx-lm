@@ -10,7 +10,7 @@ import mlx.nn as nn
 
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import scaled_dot_product_attention
-from mlx_lm.layers.moe import SwitchGLU
+from mlx_lm.layers.moe import SwitchLinear, _gather_sort, _scatter_unsort
 from mlx_lm.layers.recurrent import (
     gated_delta_update,
     gated_delta_update_states,
@@ -230,10 +230,10 @@ class GatedDeltaNet(nn.Module):
             groups=self.conv_dim,
             padding=0,
         )
-        self.in_proj_qkv = nn.Linear(d, self.conv_dim, bias=False)
-        self.in_proj_z = nn.Linear(d, self.value_dim, bias=False)
-        self.in_proj_b = nn.Linear(d, self.n_v, bias=False)
-        self.in_proj_a = nn.Linear(d, self.n_v, bias=False)
+        # One matmul for q, k and v (convolved), the output gate z, b and a.
+        self.in_proj = nn.Linear(
+            d, self.conv_dim + self.value_dim + 2 * self.n_v, bias=False
+        )
         self.dt_bias = mx.ones(self.n_v)
         self.A_log = mx.zeros(self.n_v)
         self.norm = RMSNormGated(
@@ -248,10 +248,11 @@ class GatedDeltaNet(nn.Module):
         cache: Any | None = None,
     ) -> mx.array:
         B, S, _ = x.shape
-        mixed_qkv = self.in_proj_qkv(x)
-        z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
-        b = self.in_proj_b(x)
-        a = self.in_proj_a(x)
+        split = self.conv_dim + self.value_dim
+        mixed_qkv, z, b, a = mx.split(
+            self.in_proj(x), [self.conv_dim, split, split + self.n_v], axis=-1
+        )
+        z = z.reshape(B, S, self.n_v, self.dv)
 
         conv_state = (
             cache[0]
@@ -312,11 +313,8 @@ class QSAIndexer(nn.Module):
         self.token_budget = args.indexer_budget
         self.compress_ratio = args.indexer_compress_ratio
         self.block_topk = self.token_budget // self.compress_ratio
-        self.index_qk_proj = nn.Linear(
-            args.hidden_size,
-            (self.n_heads + args.indexer_kv_heads) * self.head_dim,
-            bias=False,
-        )
+        # Its q and k come from the attention layer's input projection.
+        self.qk_dims = (self.n_heads + args.indexer_kv_heads) * self.head_dim
         self.q_layernorm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
         self.k_layernorm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
         rotary_dim = int(args.head_dim * args.partial_rotary_factor)
@@ -367,16 +365,16 @@ class QSAIndexer(nn.Module):
 
     def __call__(
         self,
-        x: mx.array,
+        qk: mx.array,
         cache: Any | None = None,
         positions: Positions | None = None,
     ) -> tuple[mx.array, mx.array] | None:
         """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
         picked blocks, then the query's own partial block. None when all keys fit in
-        the budget (causal attention)."""
-        B, S, _ = x.shape
+        the budget (causal attention). `qk` is the indexer's queries and key, as the
+        attention layer projects them."""
+        B, S, _ = qk.shape
         r = self.compress_ratio
-        qk = self.index_qk_proj(x)
         split = self.n_heads * self.head_dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.head_dim)
         # One key head (`indexer_kv_heads` is 1).
@@ -479,10 +477,14 @@ class Attention(nn.Module):
         self.head_dim = args.head_dim
         self.scale = self.head_dim**-0.5
         d = args.hidden_size
-        # q_proj also carries the output gate.
-        self.q_proj = nn.Linear(d, self.n_heads * self.head_dim * 2, bias=False)
-        self.k_proj = nn.Linear(d, self.n_kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(d, self.n_kv_heads * self.head_dim, bias=False)
+        self.indexer = QSAIndexer(args)
+        # One matmul for q (with the output gate), k, v and the indexer's q and k.
+        q_dims = self.n_heads * self.head_dim * 2
+        kv_dims = self.n_kv_heads * self.head_dim
+        self._splits = [q_dims, q_dims + kv_dims, q_dims + 2 * kv_dims]
+        self.in_proj = nn.Linear(
+            d, q_dims + 2 * kv_dims + self.indexer.qk_dims, bias=False
+        )
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, d, bias=False)
         self.q_norm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
@@ -491,7 +493,6 @@ class Attention(nn.Module):
         self.mrope = MRoPE(
             rotary_dim, base=args.rope_theta, sections=args.mrope_section
         )
-        self.indexer = QSAIndexer(args)
         self.sparse_attention = args.sparse_attention
         self.sparse_prefill_min_context = args.sparse_prefill_min_context
         self.sparse_prefill_fused = args.sparse_prefill_fused
@@ -510,13 +511,12 @@ class Attention(nn.Module):
         )
         offset = kv_cache.offset if kv_cache is not None else 0
 
-        q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
+        q, k, v, index_qk = mx.split(self.in_proj(x), self._splits, axis=-1)
+        q, gate = mx.split(q.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
-        k = self.k_norm(self.k_proj(x).reshape(B, S, self.n_kv_heads, -1)).transpose(
-            0, 2, 1, 3
-        )
-        v = self.v_proj(x).reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        k = self.k_norm(k.reshape(B, S, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+        v = v.reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
         q = _rope(q, offset, positions, self.rope, self.mrope)
         k = _rope(k, offset, positions, self.rope, self.mrope)
@@ -524,7 +524,7 @@ class Attention(nn.Module):
         if kv_cache is not None:
             k, v = kv_cache.update_and_fetch(k, v)
 
-        selection = self.indexer(x, idx_cache, positions)
+        selection = self.indexer(index_qk, idx_cache, positions)
         # A hand-built quantized cache gives (packed keys, scales, biases) and uses
         # the masked path (quantized SDPA).
         quantized = hasattr(kv_cache, "bits")
@@ -632,20 +632,54 @@ class Attention(nn.Module):
         return self.sparse_prefill_min_context
 
 
-class MLP(nn.Module):
-    def __init__(self, dim: int, hidden: int):
-        super().__init__()
-        self.gate_proj = nn.Linear(dim, hidden, bias=False)
-        self.up_proj = nn.Linear(dim, hidden, bias=False)
-        self.down_proj = nn.Linear(hidden, dim, bias=False)
-
-    def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(_swiglu(self.gate_proj(x), self.up_proj(x)))
-
-
 @partial(mx.compile)
 def _swiglu(gate: mx.array, up: mx.array) -> mx.array:
     return nn.silu(gate) * up
+
+
+class SharedExpert(nn.Module):
+    """The shared expert. Its input projection also gives the logit of the gate
+    that scales it: one matmul for gate, up and that logit."""
+
+    def __init__(self, dim: int, hidden: int):
+        super().__init__()
+        self.hidden = hidden
+        self.in_proj = nn.Linear(dim, 2 * hidden + 1, bias=False)
+        self.down_proj = nn.Linear(hidden, dim, bias=False)
+
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        """The expert's output, and its gate's logit."""
+        gate, up, logit = mx.split(
+            self.in_proj(x), [self.hidden, 2 * self.hidden], axis=-1
+        )
+        return self.down_proj(_swiglu(gate, up)), logit
+
+
+class SwitchGLU(nn.Module):
+    """The routed experts, each with its gate and up projections in one matrix
+    (as the checkpoint stores them): one gather matmul for both."""
+
+    def __init__(self, input_dims: int, hidden_dims: int, num_experts: int):
+        super().__init__()
+        self.gate_up_proj = SwitchLinear(
+            input_dims, 2 * hidden_dims, num_experts, bias=False
+        )
+        self.down_proj = SwitchLinear(hidden_dims, input_dims, num_experts, bias=False)
+
+    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        x = mx.expand_dims(x, (-2, -3))
+        # Many tokens: sort them, so each expert's rows are read in order.
+        do_sort = indices.size >= 64
+        idx, inv_order = indices, None
+        if do_sort:
+            x, idx, inv_order = _gather_sort(x, indices)
+        gate, up = mx.split(
+            self.gate_up_proj(x, idx, sorted_indices=do_sort), 2, axis=-1
+        )
+        x = self.down_proj(_swiglu(gate, up), idx, sorted_indices=do_sort)
+        if do_sort:
+            x = _scatter_unsort(x, inv_order, indices.shape)
+        return x.squeeze(-2)
 
 
 @partial(mx.compile)
@@ -678,8 +712,9 @@ class SparseMoeBlock(nn.Module):
             hidden_dims=args.moe_intermediate_size,
             num_experts=args.num_experts,
         )
-        self.shared_expert = MLP(args.hidden_size, args.shared_expert_intermediate_size)
-        self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
+        self.shared_expert = SharedExpert(
+            args.hidden_size, args.shared_expert_intermediate_size
+        )
         # Not a parameter.
         self._experts = mx.arange(args.num_experts)
 
@@ -687,7 +722,8 @@ class SparseMoeBlock(nn.Module):
         logits = self.gate(x.astype(mx.float32))
         idx, w = _moe_route(logits, self._experts, self.top_k)
         y = self.switch_mlp(x, mx.stop_gradient(idx))
-        return _moe_combine(y, w, self.shared_expert_gate(x), self.shared_expert(x), x)
+        shared, gate = self.shared_expert(x)
+        return _moe_combine(y, w, gate, shared, x)
 
 
 def _is_prime(v: int) -> bool:

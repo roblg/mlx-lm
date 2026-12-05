@@ -1,0 +1,25 @@
+# Quality harness for quantized Qwen4 variants
+
+Compares a quantized model against a higher-precision reference. The bf16
+original (106 GB) does not fit in 96 GB, so the reference is the 8-bit
+conversion.
+
+Data lives in `~/models/qwen4/eval/data` (override with `QEVAL_DATA`):
+`spec_bench.jsonl` (Spec-Bench, 480 prompts) and `gsm8k_test.jsonl`
+(GSM8K test set, 1,319 problems). Set `DEBUG=1` for per-sample progress.
+
+1. `make_ref.py`: once per reference. Greedy answers from the reference to
+   10 Spec-Bench prompts per category (60 in all), alternating thinking on
+   and off, plus the reference's top-128 log-probs at every answer position.
+2. `kl.py`: per variant. Teacher-forces the variant on those answers and
+   reports KL(ref || variant), top-1 agreement and NLL, overall and per
+   category. The reference scored against itself gives KL 0, top-1 100%.
+3. `gsm8k.py`: per variant. GSM8K accuracy, greedy, thinking off,
+   200 problems by default.
+
+```
+M=~/models/qwen4
+python make_ref.py --model $M/Qwen4-35B-A3B-8bit-mtp --out $M/eval/ref-8bit
+python kl.py --model $M/Qwen4-35B-A3B-6bit-mtp --ref $M/eval/ref-8bit --out $M/eval/results/6bit-kl.json
+python gsm8k.py --model $M/Qwen4-35B-A3B-6bit-mtp --out $M/eval/results/6bit-gsm8k.jsonl
+```

@@ -18,6 +18,8 @@ _FOLD_ONE = (
     "norm_key.weight",
     "norm_query.weight",
     "norm_conv.weight",
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
 )
 
 _NGRAM_CONSTANTS = (
@@ -113,11 +115,17 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
                 weights[q] = v * scale
 
     has_vision = "vision_tower" in model.model
+    # A checkpoint without the MTP head (converted before it was kept) loads
+    # without it.
+    has_mtp = any(k.startswith(("mtp.", "model.mtp.")) for k in weights)
+    if "mtp" in model and not has_mtp:
+        del model["mtp"]
     out, experts = {}, {}
     for k, v in weights.items():
-        # Not in this port: the MTP head.
         if k.startswith(("mtp.", "model.mtp.")):
-            continue
+            if "mtp" not in model:
+                continue
+            k = k.removeprefix("model.")
         if k.startswith(("model.visual.", "model.vision_tower.", "vision_tower.")):
             if has_vision:
                 # The Conv3d patch embedding as a Linear.

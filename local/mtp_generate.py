@@ -13,11 +13,16 @@ import argparse
 import statistics
 import time
 
+import os
+import sys
+
 import mlx.core as mx
 
 from mlx_lm import load, stream_generate
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, make_prompt_cache
 from mlx_lm.models.qwen4_exp.layers import rewind_steps
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 PROMPTS = [
     "Explain how a hash map handles collisions, with a short Python example.",
@@ -268,7 +273,12 @@ def main():
                    choices=list(DECODERS))
     p.add_argument("--repeats", type=int, default=3,
                    help="interleaved runs per configuration; medians reported")
+    p.add_argument("--fuse", action="store_true", help="apply local/fuse.py")
     args = p.parse_args()
+    if args.fuse:
+        import fuse
+
+        fuse.apply()
 
     model, tok = load(args.model, tokenizer_config={"trust_remote_code": True})
     eos = set(tok.eos_token_ids)

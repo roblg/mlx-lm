@@ -25,12 +25,15 @@ import mlx.nn as nn
 from mlx_lm import load
 from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.models.qwen4_exp import layers as L
+from mlx_lm.models.qwen4_exp import model as M
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 VIEWS = {"Reshape", "Slice", "Split", "ExpandDims", "Squeeze", "Transpose", "AsStrided",
          "Broadcast", "StopGradient", "Unflatten", "Flatten", "BroadcastAxes"}
 _tmp = tempfile.mkdtemp()
+# The graph must stay unevaluated to be exported: no layer-by-layer submission.
+M._submit = lambda x: False
 
 
 def _arrays(x):

@@ -1014,6 +1014,12 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.text.vocab_size, args.text.num_hidden_layers
         )
 
+        # With a cache the model submits each layer as it is built, except under
+        # a function transformation.
+        loss = lambda m, x: m(x, cache=make_prompt_cache(m)).sum()
+        _, grads = nn.value_and_grad(model, loss)(model, mx.array([[2, 3, 4]]))
+        self.assertTrue(all(mx.isfinite(g).all() for _, g in tree_flatten(grads)))
+
         # The runner leaves the model in float16, too coarse to compare logits.
         model.update(tree_map(lambda p: p.astype(mx.float32), model.parameters()))
 

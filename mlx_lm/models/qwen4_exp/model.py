@@ -62,6 +62,19 @@ class _ImagePrompt:
     carry: Any = 0
 
 
+def _submit(x: mx.array) -> bool:
+    """Start evaluating `x` without waiting for it. A decode step is a few
+    thousand small kernels, and building and encoding them is a large share of
+    the step's time: submitting layer by layer overlaps that with the GPU. False
+    inside a function transformation (compile, grad, vmap), where MLX refuses
+    it."""
+    try:
+        mx.async_eval(x)
+    except ValueError:
+        return False
+    return True
+
+
 class Qwen4ExpModel(nn.Module):
     def __init__(self, args: TextArgs, vision: VisionArgs | None = None):
         super().__init__()
@@ -106,10 +119,15 @@ class Qwen4ExpModel(nn.Module):
         )
 
         h = mx.tile(h, (1, 1, self.hc))
+        # With a cache (inference), each layer goes to the GPU as soon as it is
+        # built, so the GPU runs it while Python builds the next one.
+        submit = cache[0] is not None
         for layer, c in zip(self.layers, cache, strict=True):
             h = layer(
                 h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions
             )
+            if submit:
+                submit = _submit(h)
         if return_hidden:
             return self.hyper_connection_mixer(h), h
         return self.hyper_connection_mixer(h)

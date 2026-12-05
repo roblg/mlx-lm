@@ -5,6 +5,10 @@ Each module call's new primitives are those reachable from its outputs but not
 from its inputs (MLX's dot export). View-like primitives launch no kernel and
 are counted apart. Nested modules are counted in each enclosing one too, so
 read the table as a tree.
+
+Primitives are counted per declaration in the export, not per id: every call
+of a compiled function reuses its graph's primitives, ids included, so
+counting unique ids counts a compiled helper once however often it runs.
 """
 
 import argparse
@@ -41,12 +45,13 @@ def _arrays(x):
 
 
 def prims(arrays):
+    """The primitives in the graph of `arrays`, by name, one per call."""
     arrays = [a for a in arrays if isinstance(a, mx.array)]
     if not arrays:
-        return {}
+        return collections.Counter()
     path = os.path.join(_tmp, "g.dot")
     mx.export_to_dot(path, *arrays)
-    return dict(re.findall(r'\{ (\d+) \[label ="([^"]+)"', open(path).read()))
+    return collections.Counter(re.findall(r'\{ \d+ \[label ="([^"]+)"', open(path).read()))
 
 
 calls = collections.defaultdict(list)   # name -> [Counter per call]
@@ -60,8 +65,7 @@ def wrap(cls, name=None):
         before = prims(list(_arrays(args)) + list(_arrays(kwargs)))
         out = orig(self, *args, **kwargs)
         after = prims(list(_arrays(out)))
-        new = {k: v for k, v in after.items() if k not in before}
-        calls[name].append(collections.Counter(new.values()))
+        calls[name].append(after - before)
         return out
 
     cls.__call__ = call
@@ -72,13 +76,8 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--tokens", type=int, default=1)
     p.add_argument("--top", type=int, default=12)
-    p.add_argument("--fuse", action="store_true", help="apply local/fuse.py first")
     args = p.parse_args()
 
-    if args.fuse:
-        import fuse
-
-        fuse.apply()
     model, tok = load(args.model, tokenizer_config={"trust_remote_code": True})
     cache = make_prompt_cache(model)
     mx.eval(model(mx.array(tok.encode("Hello there, how are you today?"))[None], cache))
@@ -88,7 +87,7 @@ def main():
                 L.RMSNorm, L.RMSNormGated, L.MRoPE, nn.Linear, nn.QuantizedLinear):
         wrap(cls)
     out = model(mx.array([[1000] * args.tokens]), cache)
-    total = collections.Counter(prims([out]).values())
+    total = prims([out])
 
     def kernels(c):
         return sum(n for op, n in c.items() if op not in VIEWS)

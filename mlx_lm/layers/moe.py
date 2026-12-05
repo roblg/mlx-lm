@@ -42,6 +42,20 @@ def _quantize_experts(w, *, group_size, bits, mode):
     return mx.stack([q for q, _ in qs]), mx.stack([s for _, s in qs]), gs
 
 
+_LHS_INDICES = {}
+
+
+def _lhs_indices(shape):
+    """gather_qmm's default `lhs_indices` (0..n-1 over x's batch shape), made
+    once per shape: built per call it costs a kernel on every expert matmul,
+    120 a decode step on a 40-layer model."""
+    if shape not in _LHS_INDICES:
+        n = math.prod(shape)
+        _LHS_INDICES[shape] = mx.arange(n, dtype=mx.uint32).reshape(shape)
+        mx.eval(_LHS_INDICES[shape])
+    return _LHS_INDICES[shape]
+
+
 class QuantizedSwitchLinear(nn.Module):
     def __init__(
         self,
@@ -103,6 +117,7 @@ class QuantizedSwitchLinear(nn.Module):
             self["weight"],
             self["scales"],
             self.get("biases"),
+            lhs_indices=None if sorted_indices else _lhs_indices(x.shape[:-2]),
             rhs_indices=indices,
             transpose=True,
             group_size=self.group_size,

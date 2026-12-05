@@ -2,6 +2,7 @@
 
 import copy
 import importlib
+import itertools
 import math
 import unittest
 from unittest import mock
@@ -894,12 +895,13 @@ class TestModels(unittest.TestCase):
         weights = dict(tree_flatten(ref.parameters()))
         self.assertEqual(set(ref.sanitize(weights)), set(weights))
         r = args.text.hc_lowrank
-        n = len(ref.model.layers[1].ple.ple_embedding.ngram_embedding)
+        sizes = ref.model.layers[1].ple.ple_embedding.head_vocab_sizes
         layouts = [
             ("model.language_model.", True, "shard_"),  # HF
             ("language_model.model.", True, "shards."),  # mlx-vlm
             ("language_model.model.", False, "shard_"),  # TensorFold
             ("model.", False, "shards."),  # older mlx-lm conversions
+            ("model.", False, None),  # mlx-lm conversions with one table per head
         ]
         for pre, raw, shard in layouts:
             ckpt = {}
@@ -915,9 +917,17 @@ class TestModels(unittest.TestCase):
                     ckpt[p + name] = v[:r]
                     ckpt[inject + name] = v[r:]
             p = pre + "layers.1.ple.ple_embedding.ngram_embedding."
-            ckpt[p + "weight_scale"] = mx.array([2.0])
-            for name in ("weight", "scales", "biases"):
-                table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(n)])
+            if shard is None:
+                for name in ("weight", "scales", "biases"):
+                    table = ckpt.pop(p + name)
+                    for h, part in enumerate(
+                        mx.split(table, list(itertools.accumulate(sizes[:-1])))
+                    ):
+                        ckpt[f"{p}{h}.{name}"] = part
+            else:
+                ckpt[p + "weight_scale"] = mx.array([2.0])
+            for name in ("weight", "scales", "biases") if shard else ():
+                table = ckpt.pop(p + name)
                 if name != "weight":
                     table = table / 2
                 rows = math.ceil(table.shape[0] / 128) * 128
@@ -928,6 +938,29 @@ class TestModels(unittest.TestCase):
             self.assertEqual(set(out), set(weights))
             for k, v in weights.items():
                 self.assertTrue(mx.array_equal(out[k], v), (pre, k))
+
+        # Quantizing the merged n-gram table from the source's row shards, piece
+        # by piece, matches quantizing the whole table.
+        src = copy.deepcopy(model)
+        w = dict(tree_flatten(src.parameters()))
+        p = "model.layers.1.ple.ple_embedding.ngram_embedding."
+        table = w.pop(p + "weight")
+        rows = math.ceil(table.shape[0] / 128) * 128
+        padded = mx.pad(table, [(0, rows - table.shape[0]), (0, 0)])
+        for i, part in enumerate(mx.split(padded, 4)):
+            w[f"{p}shards.{i}.weight"] = part
+        src.load_weights(list(src.sanitize(w).items()))
+        nn.quantize(
+            src,
+            32,
+            4,
+            class_predicate=lambda _, m: hasattr(m, "to_quantized")
+            and m.weight.shape[-1] % 32 == 0,
+        )
+        q = src.model.layers[1].ple.ple_embedding.ngram_embedding
+        self.assertIsInstance(q, nn.QuantizedEmbedding)
+        for got, want in zip((q.weight, q.scales, q.biases), mx.quantize(table, 32, 4)):
+            self.assertTrue(mx.array_equal(got, want))
 
         # The checkpoint's n-gram hash constants are checked, then dropped.
         key = "model.layers.1.ple.ple_embedding.layer_multipliers"

@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import mlx.core as mx
@@ -60,10 +61,24 @@ class RMSNorm(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         if self.group_size is None:
             return mx.fast.rms_norm(x, self.weight, eps=self.eps)
-        shape = x.shape
-        x = x.reshape(*shape[:-1], -1, self.group_size)
-        x = mx.fast.rms_norm(x, None, eps=self.eps).reshape(shape)
-        return x * self.weight
+        return _group_rms_norm(x, self.weight, self.eps, self.group_size)
+
+
+# Decoding is bound by kernel launches (about 3,300 a step unfused, 2,500
+# with these), so the small elementwise tails below are compiled into one
+# kernel each. The helpers take every weight as an argument, so a compiled
+# graph never holds a parameter. Compiles are per input shape: decoding sees
+# a handful.
+
+
+def _group_rms_norm_impl(
+    x: mx.array, weight: mx.array, eps: float, group: int
+) -> mx.array:
+    x = mx.fast.rms_norm(mx.unflatten(x, -1, (-1, group)), None, eps=eps)
+    return mx.flatten(x, -2, -1) * weight
+
+
+_group_rms_norm = mx.compile(_group_rms_norm_impl)
 
 
 def _record(cache: Any, slot: int, kind: str, value: Any, n: int = 0) -> None:
@@ -182,9 +197,16 @@ class RMSNormGated(nn.Module):
         self.activation = activation
 
     def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
-        act = mx.sigmoid if self.activation == "sigmoid" else nn.silu
-        out = mx.fast.rms_norm(x, self.weight, eps=self.eps)
-        return (out * act(gate.astype(mx.float32))).astype(x.dtype)
+        return _gated_rms_norm(x, gate, self.weight, self.eps, self.activation)
+
+
+@partial(mx.compile)
+def _gated_rms_norm(
+    x: mx.array, gate: mx.array, weight: mx.array, eps: float, activation: str
+) -> mx.array:
+    act = mx.sigmoid if activation == "sigmoid" else nn.silu
+    out = mx.fast.rms_norm(x, weight, eps=eps)
+    return (out * act(gate.astype(mx.float32))).astype(x.dtype)
 
 
 class GatedDeltaNet(nn.Module):
@@ -618,7 +640,32 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(hidden, dim, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(_swiglu(self.gate_proj(x), self.up_proj(x)))
+
+
+@partial(mx.compile)
+def _swiglu(gate: mx.array, up: mx.array) -> mx.array:
+    return nn.silu(gate) * up
+
+
+@partial(mx.compile)
+def _moe_route(
+    logits: mx.array, experts: mx.array, top_k: int
+) -> tuple[mx.array, mx.array]:
+    """The top-k experts and the softmax of their logits (the reference's
+    renormalized top-k). Selecting against `experts` (0..E-1) replaces
+    take_along_axis, whose gather costs four kernels."""
+    idx = mx.argpartition(-logits, top_k - 1, axis=-1)[..., :top_k]
+    picked = mx.where(idx[..., None] == experts, logits[..., None, :], 0.0)
+    return idx, mx.softmax(picked.sum(axis=-1), axis=-1)
+
+
+@partial(mx.compile)
+def _moe_combine(
+    y: mx.array, w: mx.array, gate: mx.array, shared: mx.array, x: mx.array
+) -> mx.array:
+    """The weighted experts plus the gated shared expert, in `x`'s dtype."""
+    return (y * w[..., None]).sum(axis=-2).astype(x.dtype) + mx.sigmoid(gate) * shared
 
 
 class SparseMoeBlock(nn.Module):
@@ -633,15 +680,14 @@ class SparseMoeBlock(nn.Module):
         )
         self.shared_expert = MLP(args.hidden_size, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
+        # Not a parameter.
+        self._experts = mx.arange(args.num_experts)
 
     def __call__(self, x: mx.array) -> mx.array:
         logits = self.gate(x.astype(mx.float32))
-        idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
-        idx = mx.stop_gradient(idx)
-        # The softmax of the top-k logits: the reference's renormalized top-k.
-        w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
-        out = (self.switch_mlp(x, idx) * w[..., None]).sum(axis=-2).astype(x.dtype)
-        return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        idx, w = _moe_route(logits, self._experts, self.top_k)
+        y = self.switch_mlp(x, mx.stop_gradient(idx))
+        return _moe_combine(y, w, self.shared_expert_gate(x), self.shared_expert(x), x)
 
 
 def _is_prime(v: int) -> bool:
@@ -677,8 +723,72 @@ def _ngram_multipliers(*, vocab_size: int, ngram_size: int, seed: int) -> list[i
     ]
 
 
+class NGramTable(nn.Embedding):
+    """Every head's n-gram table in one: head h's rows start at its offset,
+    so one lookup serves all heads.
+
+    `sanitize` can leave the source pieces in `_parts` (row blocks that
+    concatenate to `weight`). Quantizing then works piece by piece, so the
+    full-precision table (41 GB for Qwen4-35B-A3B) is never built at once.
+    """
+
+    def to_quantized(self, group_size: int = 64, bits: int = 4, mode: str = "affine"):
+        parts = getattr(self, "_parts", None)
+        if parts is None:
+            return super().to_quantized(group_size, bits, mode)
+        rows, dims = self.weight.shape
+        pieces, start = [], 0
+        for p in parts:
+            p = p[: rows - start]  # the source pads the last piece
+            start += p.shape[0]
+            pieces.append(
+                mx.quantize(p.astype(self.weight.dtype), group_size, bits, mode=mode)
+            )
+        q = nn.QuantizedEmbedding(rows, dims, group_size, bits, mode=mode)
+        q.weight = mx.concatenate([p[0] for p in pieces])
+        q.scales = mx.concatenate([p[1] for p in pieces])
+        q.biases = (
+            mx.concatenate([p[2] for p in pieces]) if len(pieces[0]) > 2 else None
+        )
+        return q
+
+
+def _ngram_tokens(history: mx.array, n: int, eos: int) -> list[mx.array]:
+    """x[t], x[t-1], ... for the new tokens; `history` starts with the n-1
+    tokens before them. Older tokens past an EOS read as EOS."""
+    new = history.shape[1] - (n - 1)
+    # HF's `_shift_right_ignore_eos`, at the new positions only.
+    tokens = [history[:, n - 1 :], history[:, n - 2 : n - 2 + new]]
+    for s in range(2, n):
+        older = history[:, n - 1 - s : n - 1 - s + new]
+        tokens.append(mx.where(tokens[-1] == eos, eos, older))
+    return tokens
+
+
+@partial(mx.compile)
+def _ngram_rows(
+    history: mx.array,
+    mults: mx.array,
+    sizes: mx.array,
+    offsets: mx.array,
+    n: int,
+    eos: int,
+    heads_per_ngram: int,
+) -> mx.array:
+    """Row ids in the merged table: the hash per head plus its offset."""
+    tokens = _ngram_tokens(history.astype(mx.int64), n, eos)
+    # Step s gives the hash of the (s+1)-gram.
+    mixed = tokens[0] * mults[0]
+    rows = []
+    for s in range(1, len(tokens)):
+        mixed = mx.bitwise_xor(mixed, tokens[s] * mults[s])
+        lo = (s - 1) * heads_per_ngram
+        rows.append(mixed[..., None] % sizes[lo : lo + heads_per_ngram])
+    return mx.concatenate(rows, axis=-1) + offsets
+
+
 class NGramEmbedding(nn.Module):
-    """N-gram hash tables, one per head (~51B parameters)."""
+    """N-gram hash tables, one per head (~20B parameters), stored as one."""
 
     def __init__(self, args: TextArgs, *, ple_layer_index: int):
         super().__init__()
@@ -700,8 +810,7 @@ class NGramEmbedding(nn.Module):
             offsets.append(total)
             total += s
         self.head_vocab_sizes = sizes
-        # One table per head keeps each checkpoint file small (~6 GB in bf16).
-        self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
+        self.ngram_embedding = NGramTable(total, head_dim)
 
         mults = _ngram_multipliers(
             vocab_size=args.vocab_size,
@@ -727,33 +836,16 @@ class NGramEmbedding(nn.Module):
             if getattr(cache, "steps", None) is not None:
                 _record(cache, 3, "window", history ^ eos, n - 1)
 
-        tokens = self._ngram_tokens(history.astype(mx.int64))
-
-        # Step s gives the hash of the (s+1)-gram.
-        mixed = tokens[0] * self._mults[0]
-        rows = []
-        for s in range(1, n):
-            mixed = mx.bitwise_xor(mixed, tokens[s] * self._mults[s])
-            lo = (s - 1) * self.heads_per_ngram
-            rows.append(mixed[..., None] % self._sizes[lo : lo + self.heads_per_ngram])
-        rows = mx.concatenate(rows, axis=-1)
-
-        return mx.concatenate(
-            [table(rows[..., h]) for h, table in enumerate(self.ngram_embedding)],
-            axis=-1,
+        rows = _ngram_rows(
+            history,
+            self._mults,
+            self._sizes,
+            self._offsets,
+            n,
+            eos,
+            self.heads_per_ngram,
         )
-
-    def _ngram_tokens(self, history: mx.array) -> list[mx.array]:
-        """x[t], x[t-1], ... for the new tokens; `history` starts with the n-1
-        tokens before them. Older tokens past an EOS read as EOS."""
-        n, eos = self.ngram_size, self.eos_token_id
-        new = history.shape[1] - (n - 1)
-        # HF's `_shift_right_ignore_eos`, at the new positions only.
-        tokens = [history[:, n - 1 :], history[:, n - 2 : n - 2 + new]]
-        for s in range(2, n):
-            older = history[:, n - 1 - s : n - 1 - s + new]
-            tokens.append(mx.where(tokens[-1] == eos, eos, older))
-        return tokens
+        return mx.flatten(self.ngram_embedding(rows), -2, -1)
 
 
 class PLELayer(nn.Module):
@@ -792,17 +884,16 @@ class PLELayer(nn.Module):
             # Padding reads as EOS, like the start of a prompt.
             ids = mx.where(mask, ids, self.ple_embedding.eos_token_id)
         emb = self.ple_embedding(ids, cache)
-
-        key = self.norm_key(self.key_proj(emb))
-        key = key.reshape(*key.shape[:-1], self.hc, self.d)
-        value = self.value_proj(emb)
-        query = self.norm_query(hidden)
-        query = query.reshape(*query.shape[:-1], self.hc, self.d)
-
-        gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.d)
-        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
-        gated = mx.sigmoid(gate) * value[..., None, :]
-        gated = gated.reshape(*gated.shape[:-2], -1)
+        gated = _ple_gate(
+            self.key_proj(emb),
+            self.value_proj(emb),
+            hidden,
+            self.norm_key.weight,
+            self.norm_query.weight,
+            self.norm_key.eps,
+            self.hc,
+            self.d,
+        )
         if mask is not None:
             gated = mx.where(mask[..., None], gated, 0)
 
@@ -822,6 +913,27 @@ class PLELayer(nn.Module):
         return nn.silu(self.conv1d(full))
 
 
+@partial(mx.compile)
+def _ple_gate(
+    key: mx.array,
+    value: mx.array,
+    hidden: mx.array,
+    key_weight: mx.array,
+    query_weight: mx.array,
+    eps: float,
+    hc: int,
+    d: int,
+) -> mx.array:
+    """Gate the value per stream by the key-query score, signed square root."""
+    key = mx.unflatten(_group_rms_norm_impl(key, key_weight, eps, d), -1, (hc, d))
+    query = mx.unflatten(
+        _group_rms_norm_impl(hidden, query_weight, eps, d), -1, (hc, d)
+    )
+    gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(d)
+    gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+    return mx.flatten(mx.sigmoid(gate) * value[..., None, :], -2, -1)
+
+
 class GatedResidual(nn.Module):
     def __init__(self, args: TextArgs, *, use_combine: bool = True):
         super().__init__()
@@ -837,21 +949,38 @@ class GatedResidual(nn.Module):
         self.input_mix_weight_up = nn.Linear(self.lowrank, hc_dim, bias=False)
 
     def __call__(self, hyper: mx.array) -> mx.array | tuple[mx.array, mx.array]:
+        """The mixed input [..., D] and, with `use_combine`, the raw inject
+        logits [..., hc] for `_inject`."""
         normed = self.hc_norm(hyper)
         down = self.input_mix_weight_down(normed)
-        w = nn.silu(down[..., : self.lowrank] / self.hc)
-        w = mx.sigmoid(self.input_mix_weight_up(w))
-        w = w.reshape(*w.shape[:-1], self.hc, self.d)
-        mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
+        if self.use_combine:
+            down, inject = mx.split(down, [self.lowrank], axis=-1)
+        w = _mix_gate(down, self.hc)
+        mixed = _mix_streams(self.input_mix_weight_up(w), normed, self.hc, self.d)
         if not self.use_combine:
             return mixed
-        inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
         return mixed, inject
 
 
+@partial(mx.compile)
+def _mix_gate(down: mx.array, hc: int) -> mx.array:
+    return nn.silu(down / hc)
+
+
+@partial(mx.compile)
+def _mix_streams(up: mx.array, normed: mx.array, hc: int, d: int) -> mx.array:
+    # The mean over streams as a flat product and a sum: the divide by hc (a
+    # power of two) is exact, and the sigmoid fuses with the multiply.
+    prod = mx.sigmoid(up) * normed * (1 / hc)
+    return mx.unflatten(prod, -1, (hc, d)).sum(axis=-2)
+
+
+@partial(mx.compile)
 def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
-    """Add `x` to every hyper-connection stream, scaled per stream."""
-    return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+    """Add `x` to every hyper-connection stream, scaled per stream by
+    2 * sigmoid(inject / hc), with `inject` the raw logits."""
+    inject = 2 * mx.sigmoid(inject / inject.shape[-1])
+    return hyper + mx.flatten(x[..., None, :] * inject[..., None], -2, -1)
 
 
 class DecoderLayer(nn.Module):

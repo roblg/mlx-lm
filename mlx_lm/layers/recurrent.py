@@ -6,7 +6,11 @@ from typing import Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.kernels.gated_delta import gated_delta_kernel
+from mlx_lm.kernels.gated_delta import (
+    gated_delta_kernel,
+    gated_delta_kernel_states,
+    gated_delta_states_supported,
+)
 from mlx_lm.kernels.ssm import ssm_update_kernel
 
 __all__ = [
@@ -16,6 +20,7 @@ __all__ = [
     "create_ssm_mask",
     "gated_delta_ops",
     "gated_delta_update",
+    "gated_delta_update_states",
     "normalize_qk",
     "segsum",
     "ssm_attn",
@@ -191,6 +196,48 @@ def gated_delta_update(
 
 
 @mx.compile
+def gated_delta_update_states(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    a: mx.array,
+    b: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    state: Optional[mx.array] = None,
+) -> Tuple[mx.array, mx.array]:
+    """gated_delta_update that returns the state after every token,
+    [B, T, Hv, Dv, Dk], for rolling back to any of them (speculative decoding).
+    One kernel launch where the packed kernel applies, otherwise one
+    gated_delta_update per token."""
+    if state is None:
+        B, _, Hk, Dk = q.shape
+        Hv, Dv = v.shape[-2:]
+        state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+    g = compute_g(A_log, a, dt_bias)
+    if (
+        mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and gated_delta_states_supported(q, k, v, g, state)
+    ):
+        return gated_delta_kernel_states(q, k, v, g, mx.sigmoid(b), state)
+    outs, states = [], []
+    for t in range(q.shape[1]):
+        o, state = gated_delta_update(
+            q[:, t : t + 1],
+            k[:, t : t + 1],
+            v[:, t : t + 1],
+            a=a[:, t : t + 1],
+            b=b[:, t : t + 1],
+            A_log=A_log,
+            dt_bias=dt_bias,
+            state=state,
+        )
+        outs.append(o)
+        states.append(state)
+    return mx.concatenate(outs, axis=1), mx.stack(states, axis=1)
+
+
 def compute_dt(dt, dt_bias, time_step_limit):
     dt = dt.astype(mx.float32)
     dt = nn.softplus(dt + dt_bias)

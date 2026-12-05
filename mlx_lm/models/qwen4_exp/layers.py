@@ -10,7 +10,11 @@ import mlx.nn as nn
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
-from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
+from mlx_lm.layers.recurrent import (
+    gated_delta_update,
+    gated_delta_update_states,
+    normalize_qk,
+)
 from mlx_lm.models.qwen4_exp.config import TextArgs
 
 __all__ = [
@@ -76,7 +80,7 @@ def rewind_steps(cache: Any, kept: int) -> None:
         if kind == "window":
             cache[slot] = value[:, kept : kept + n]
         else:
-            cache[slot] = value[kept - 1]
+            cache[slot] = value[:, kept - 1]
     cache.steps = None
 
 
@@ -250,23 +254,11 @@ class GatedDeltaNet(nn.Module):
 
         state = cache[1] if cache is not None else None
         if getattr(cache, "steps", None) is not None and mask is None:
-            # One step at a time, keeping the state after each token.
-            outs, states = [], []
-            for t in range(S):
-                o, state = gated_delta_update(
-                    q[:, t : t + 1],
-                    k[:, t : t + 1],
-                    v[:, t : t + 1],
-                    a=a[:, t : t + 1],
-                    b=b[:, t : t + 1],
-                    A_log=self.A_log,
-                    dt_bias=self.dt_bias,
-                    state=state,
-                    use_kernel=not self.training,
-                )
-                outs.append(o)
-                states.append(state)
-            out = mx.concatenate(outs, axis=1)
+            # Keep the state after each token, for rewinding.
+            out, states = gated_delta_update_states(
+                q, k, v, a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias, state=state
+            )
+            state = states[:, -1]
             _record(cache, 1, "states", states)
         else:
             out, state = gated_delta_update(

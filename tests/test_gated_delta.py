@@ -10,7 +10,11 @@ from mlx_lm.kernels.gated_delta import (
     gated_delta_kernel_unpacked,
     gated_delta_kernel_xtree,
 )
-from mlx_lm.layers.recurrent import gated_delta_ops
+from mlx_lm.layers.recurrent import (
+    gated_delta_ops,
+    gated_delta_update,
+    gated_delta_update_states,
+)
 
 
 def _normed(shape, D, dtype):
@@ -147,6 +151,36 @@ class TestGatedDelta(unittest.TestCase):
         mx.eval(y_k, s_k, y_r, s_r)
         self.assertLess(_rel_l2(y_k, y_r), 2e-3)
         self.assertLess(_rel_l2(s_k, s_r), 2e-3)
+
+    def test_states_match_one_token_at_a_time(self):
+        mx.random.seed(3)
+        B, T, Hk, Hv, D = 2, 4, 4, 8, 128
+        q = mx.random.normal((B, T, Hk, D)).astype(mx.bfloat16) * D**-0.5
+        k = mx.random.normal((B, T, Hk, D)).astype(mx.bfloat16) * D**-0.5
+        v = mx.random.normal((B, T, Hv, D)).astype(mx.bfloat16)
+        a = mx.random.normal((B, T, Hv)).astype(mx.bfloat16)
+        b = mx.random.normal((B, T, Hv)).astype(mx.bfloat16)
+        A_log = mx.random.normal((Hv,))
+        dt_bias = mx.random.normal((Hv,))
+        state = mx.random.normal((B, Hv, D, D)) * 0.1
+
+        out, states = gated_delta_update_states(q, k, v, a, b, A_log, dt_bias, state)
+        self.assertEqual(states.shape, (B, T, Hv, D, D))
+        outs = []
+        for t in range(T):
+            o, state = gated_delta_update(
+                q[:, t : t + 1],
+                k[:, t : t + 1],
+                v[:, t : t + 1],
+                a=a[:, t : t + 1],
+                b=b[:, t : t + 1],
+                A_log=A_log,
+                dt_bias=dt_bias,
+                state=state,
+            )
+            outs.append(o)
+            self.assertTrue(mx.array_equal(states[:, t], state))
+        self.assertTrue(mx.array_equal(out, mx.concatenate(outs, axis=1)))
 
     def test_unsupported_shapes_fall_back(self):
         if mx.default_device() != mx.gpu:

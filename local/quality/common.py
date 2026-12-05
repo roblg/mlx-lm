@@ -23,7 +23,14 @@ def log(*a):
 
 
 def load_model(path):
-    return load(path, tokenizer_config={"trust_remote_code": True})
+    """QEVAL_DTYPE=float32 casts every floating-point parameter (norms, quantization
+    scales and biases, unquantized weights) so activations are computed in fp32."""
+    model, tok = load(path, tokenizer_config={"trust_remote_code": True})
+    dtype = os.environ.get("QEVAL_DTYPE")
+    if dtype:
+        model.set_dtype(getattr(mx, dtype))
+        log(f"parameters cast to {dtype}")
+    return model, tok
 
 
 def spec_bench(per_category=10):

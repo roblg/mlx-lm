@@ -78,7 +78,8 @@ def main():
                 "positions": int(kl.size)}
 
     result = {"model": str(Path(args.model).resolve()), "ref": str(ref.resolve()),
-              "fuse": args.fuse, "stepwise": args.stepwise, "overall": summarize(rows), "by_category": {},
+              "fuse": args.fuse, "stepwise": args.stepwise,
+              "dtype": __import__("os").environ.get("QEVAL_DTYPE", "default"), "overall": summarize(rows), "by_category": {},
               "thinking": summarize([r for r in rows if r["thinking"]]),
               "no_thinking": summarize([r for r in rows if not r["thinking"]])}
     for cat in sorted({r["category"] for r in rows}):

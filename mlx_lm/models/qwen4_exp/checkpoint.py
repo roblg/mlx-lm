@@ -63,17 +63,66 @@ def _check_ngram_constant(model, key: str, value: mx.array) -> None:
         )
 
 
+# Layers the model computes as one matmul (they read the same input), and the
+# checkpoint layers each is made of, in order.
+_MERGES = (
+    (
+        "linear_attn.in_proj",
+        (
+            "linear_attn.in_proj_qkv",
+            "linear_attn.in_proj_z",
+            "linear_attn.in_proj_b",
+            "linear_attn.in_proj_a",
+        ),
+    ),
+    (
+        "self_attn.in_proj",
+        (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.indexer.index_qk_proj",
+        ),
+    ),
+    (
+        "mlp.shared_expert.in_proj",
+        (
+            "mlp.shared_expert.gate_proj",
+            "mlp.shared_expert.up_proj",
+            "mlp.shared_expert_gate",
+        ),
+    ),
+    (
+        "mlp.switch_mlp.gate_up_proj",
+        ("mlp.switch_mlp.gate_proj", "mlp.switch_mlp.up_proj"),
+    ),
+)
+
+
 def _merge_linears(
     weights: dict[str, mx.array], parts: list[str], *, target: str
 ) -> None:
     """Concatenate the layers `parts` into `target` along the output axis,
-    with their scales and biases when quantized."""
+    with their scales and biases when quantized. Quantized parts must share
+    their bits, group size and mode."""
     for name in ("weight", "scales", "biases"):
         keys = [f"{p}.{name}" for p in parts]
-        if all(k in weights for k in keys):
-            weights[f"{target}.{name}"] = mx.concatenate(
-                [weights.pop(k) for k in keys], axis=-2
+        if not any(k in weights for k in keys):
+            continue
+        if not all(k in weights for k in keys):
+            missing = [k for k in keys if k not in weights]
+            raise ValueError(f"{target}: the checkpoint has no {', '.join(missing)}")
+        vs = [weights[k] for k in keys]
+        shapes = {(v.dtype, v.shape[:-2], v.shape[-1]) for v in vs}
+        if len(shapes) > 1:
+            raise ValueError(
+                f"{target}: its parts {parts} were stored with different "
+                f"quantization (shapes {[v.shape for v in vs]}); convert them "
+                "with the same bits, group size and mode"
             )
+        for k in keys:
+            del weights[k]
+        weights[f"{target}.{name}"] = mx.concatenate(vs, axis=-2)
 
 
 def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
@@ -138,12 +187,11 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         # Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
         k = _NGRAM_SHARD_RE.sub(r".ngram_embedding.shards.\1.", k)
 
-        # The experts stack as (E, out, in); gate_up_proj holds gate, then up.
+        # The experts stack as (E, out, in); gate_up_proj holds gate, then up,
+        # as the model does.
         if k.endswith("mlp.experts.gate_up_proj"):
             base = k[: -len("experts.gate_up_proj")]
-            mid = v.shape[-2] // 2
-            out[base + "switch_mlp.gate_proj.weight"] = v[..., :mid, :]
-            out[base + "switch_mlp.up_proj.weight"] = v[..., mid:, :]
+            out[base + "switch_mlp.gate_up_proj.weight"] = v
             continue
         if k.endswith("mlp.experts.down_proj"):
             base = k[: -len("experts.down_proj")]
@@ -164,6 +212,14 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         out[f"{base}.switch_mlp.{proj}.weight"] = mx.stack(
             [parts[i] for i in range(len(parts))]
         )
+
+    # Layers that read the same input are one matmul; older MLX conversions and
+    # the source store them apart.
+    for target, parts in _MERGES:
+        first = f".{parts[0]}.weight"
+        for k in [k for k in out if k.endswith(first)]:
+            p = k[: -len(first) + 1]
+            _merge_linears(out, [p + q for q in parts], target=p + target)
 
     # Merge the checkpoint's block inject into the mix down.
     for k in [k for k in out if k.endswith("block_inject_weight.weight")]:

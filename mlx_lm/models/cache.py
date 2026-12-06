@@ -683,6 +683,16 @@ class ArraysCache(_BaseCache):
             self.lengths -= N
         if self.left_padding is not None:
             self.left_padding -= N
+        # Make sure left_padding and lengths are evaluated with the state.
+        # Hybrid models (qwen3_next, qwen3_5, qwen4_exp) build their mask from
+        # one layer's cache, so the other layers' counters are never read:
+        # each would grow a lazy graph by one node a step, every node holding
+        # a Metal buffer, until long batched generation fails with
+        # "[metal::malloc] Resource limit".
+        counters = [x for x in (self.left_padding, self.lengths) if x is not None]
+        i = next((i for i, c in enumerate(self.cache) if c is not None), None)
+        if counters and i is not None:
+            self.cache[i] = mx.depends(self.cache[i], counters)
 
     def make_mask(self, N: int):
         pos = mx.arange(N)
@@ -930,6 +940,10 @@ class BatchKVCache(_BaseCache):
         self._idx += keys.shape[2]
         self.keys[..., prev : self._idx, :] = keys
         self.values[..., prev : self._idx, :] = values
+
+        # Make sure left_padding and offset are evaluated: a model may read
+        # only one layer's offset (see ArraysCache.advance).
+        self.keys = mx.depends(self.keys, (self.left_padding, self.offset))
         return self.keys_and_values()
 
     def keys_and_values(self):

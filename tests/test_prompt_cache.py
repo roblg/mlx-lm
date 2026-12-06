@@ -825,6 +825,29 @@ class TestPromptCache(unittest.TestCase):
         self.assertEqual(cache.lengths.item(), 3 - 256)
         self.assertEqual(cache.left_padding.item(), 2 - 256)
 
+    def test_unread_batch_counters_stay_evaluated(self):
+        # Batched decoding evaluates only each step's output. A model that
+        # builds its masks and positions from one layer's cache never reads
+        # the other layers' left_padding or offset; they must still be
+        # evaluated each step rather than grow a lazy graph (each node holds a
+        # Metal buffer, and long runs hit Metal's resource limit).
+        arrays = ArraysCache(1, left_padding=[2, 0])
+        kv = BatchKVCache(left_padding=[2, 0])
+        for _ in range(64):
+            x = mx.ones((2, 8))
+            arrays[0] = (arrays[0] if arrays[0] is not None else 0) + x
+            arrays.advance(1)
+            k, v = kv.update_and_fetch(arrays[0][:, None, None], x[:, None, None])
+            mx.eval(k[:, 0, -1] + v[:, 0, -1])
+
+        for attr in [arrays.left_padding, kv.offset]:
+            f = io.StringIO()
+            mx.export_to_dot(f, attr)
+            f.seek(0)
+            self.assertEqual(f.read().count("->"), 0)
+        self.assertEqual(arrays.left_padding.tolist(), [2 - 64, -64])
+        self.assertEqual(kv.offset.tolist(), [-2 + 64, 64])
+
     def test_window_mask_with_full_kv_cache(self):
         c = KVCache()
         kv = mx.zeros((1, 1, 32, 128))

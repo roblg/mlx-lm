@@ -230,6 +230,19 @@ class Model(nn.Module):
         )
         return self.logits(out), streams
 
+    def mtp_prefill(
+        self,
+        inputs: mx.array,
+        next_ids: mx.array,
+        cache: list[Any],
+        mtp_cache: list[Any],
+    ) -> None:
+        """Run the main model and the MTP head over the same prompt positions, with
+        no LM head: `next_ids` holds the token after each input. Only the caches
+        change; evaluate their state."""
+        _, hidden = self.model(inputs, cache, return_hidden=True)
+        self.mtp(hidden, self.model.embed_tokens(next_ids), next_ids, mtp_cache)
+
     def make_mtp_cache(self) -> list[Any]:
         return [CacheList(KVCache(), KVCache()) for _ in self.mtp.layers]
 

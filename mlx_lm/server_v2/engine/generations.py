@@ -2,6 +2,7 @@
 
 import dataclasses
 import sys
+from collections.abc import Sequence
 from typing import Any
 
 import mlx.core as mx
@@ -32,6 +33,8 @@ class Generation:
 
     # Set when the prefill starts, and cleared when the decode batch takes it.
     prompt_cache: list[Any] | None = None
+    # The MTP head's cache, over the same tokens; None without MTP.
+    mtp_cache: list[Any] | None = None
     num_prefilled: int = 0
     num_cached: int = 0
 
@@ -47,6 +50,11 @@ class Generation:
     def prefilled_tokens(self) -> list[int]:
         """The prompt tokens that the prompt cache holds."""
         return list(self.request.tokens[: self.num_prefilled])
+
+    @property
+    def caches(self) -> list[Any]:
+        """The prompt cache, then the MTP cache if any: one cache store entry."""
+        return self.prompt_cache + (self.mtp_cache or [])
 
     @property
     def num_computed(self) -> int:
@@ -149,6 +157,11 @@ class Decoding:
         return len(self._generations) >= self._max_rows
 
     @property
+    def num_rows(self) -> int:
+        """The requests in decode."""
+        return len(self._generations)
+
+    @property
     def is_empty(self) -> bool:
         """Whether there is no row, also none left to remove."""
         return not (self._generations or self._dropped)
@@ -159,11 +172,17 @@ class Decoding:
         *,
         sampler: sample_utils.Sampler,
         logits_processors: list[sample_utils.LogitsProcessor],
+        tokens: Sequence[int] | None = None,
     ) -> None:
-        """Give a prefilled request a row; the row takes its prompt cache."""
-        request = generation.request
-        last_token = list(request.tokens[-1:])
-        earlier_tokens = list(request.tokens[:-1])
+        """Give a prefilled request a row; the row takes its prompt cache.
+
+        ``tokens`` are the request's tokens so far, the prompt if None: the cache
+        holds all but the last.
+        """
+        if tokens is None:
+            tokens = generation.request.tokens
+        last_token = list(tokens[-1:])
+        earlier_tokens = list(tokens[:-1])
         (uid,) = self._generator.insert(
             [last_token],
             caches=[generation.prompt_cache],
@@ -174,6 +193,7 @@ class Decoding:
 
         # A reference here would keep the memory of the row.
         generation.prompt_cache = None
+        generation.mtp_cache = None
         self._generations[uid] = generation
         self._uids[generation] = uid
 

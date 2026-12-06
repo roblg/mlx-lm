@@ -22,7 +22,7 @@ from mlx_lm import sample_utils, tokenizer_utils
 from mlx_lm.generate import TextState, TextStateMachine
 from mlx_lm.models import cache
 from mlx_lm.server_v2 import settings
-from mlx_lm.server_v2.engine import distributed, errors, generations, protocol
+from mlx_lm.server_v2.engine import distributed, errors, generations, mtp, protocol
 
 __all__ = ["Engine", "EngineStatus"]
 
@@ -367,6 +367,12 @@ class _Worker:
         self._decoding: generations.Decoding | None = None
         self._cache_store: cache.LRUPromptCache | None = None
 
+        # MTP drafts per round; 0 without MTP.
+        self._mtp_drafts = 0
+        # The request that decodes alone with MTP, outside the batch; while it
+        # does, the batch has no rows.
+        self._solo: mtp.SoloDecoding | None = None
+
         # The events of this step; the step returns them.
         self._events: _StepEvents = []
 
@@ -386,6 +392,15 @@ class _Worker:
         self._decoding = generations.Decoding(
             self._model, max_rows=self._config.decode_concurrency
         )
+
+        # Not distributed: the ranks would have to agree on every round.
+        if (
+            self._config.mtp_drafts > 0
+            and self._group is None
+            and mtp.supports_mtp(self._model)
+        ):
+            self._mtp_drafts = self._config.mtp_drafts
+            _logger.info("MTP on: %d drafts per round.", self._mtp_drafts)
 
         return vocab_size
 
@@ -436,6 +451,7 @@ class _Worker:
 
         self._decoding = None
         self._cache_store = None
+        self._solo = None
         mx.clear_cache()
 
     def _process_commands(self) -> bool:
@@ -498,7 +514,7 @@ class _Worker:
             return
 
         if generation is self._prefilling and generation.num_computed > 0:
-            self._store_cache(generation.prompt_cache, generation.prefilled_tokens)
+            self._store_cache(generation.caches, generation.prefilled_tokens)
 
         event = protocol.FinishedEvent(
             reason=protocol.FinishReason.CANCELLED, usage=generation.usage
@@ -516,6 +532,56 @@ class _Worker:
         for generation, token, logprobs in self._decoding.decode():
             self._read_token(generation, token, logprobs=logprobs)
 
+        if self._solo is not None:
+            self._solo_round()
+
+    def _solo_round(self) -> None:
+        """One MTP round of the request that decodes alone."""
+        solo = self._solo
+        generation = solo.generation
+        num_used = 0
+        for token in solo.propose():
+            num_used += 1
+            self._read_token(generation, token, logprobs=())
+            if generation.handle not in self._generations:
+                break
+
+        ended = generation.handle not in self._generations
+        solo.commit(num_used, more=not ended)
+        if ended:
+            self._end_solo("finished")
+
+    def _end_solo(self, reason: str) -> None:
+        """Store the cache of the request that decoded alone, and free its slot."""
+        solo, self._solo = self._solo, None
+        solo.log_stats(reason)
+        prompt_cache, mtp_cache = solo.release()
+        self._store_cache(prompt_cache + mtp_cache, solo.tokens[:-1])
+
+    def _hand_off_solo(self) -> None:
+        """Move the request that decodes alone into the batch, without MTP."""
+        solo, self._solo = self._solo, None
+        generation = solo.generation
+        solo.log_stats("joined the batch")
+        prompt_cache, _ = solo.release()
+        generation.prompt_cache = prompt_cache
+        sampler, processors = _sampler_and_processors(
+            generation.request.params,
+            xtc_special_tokens=self._xtc_special_tokens,
+        )
+        self._decoding.add(
+            generation,
+            sampler=sampler,
+            logits_processors=processors,
+            tokens=solo.tokens,
+        )
+
+    @property
+    def _decode_full(self) -> bool:
+        """Whether no decode slot is free: the batch rows and the solo request."""
+        num_decoding = self._decoding.num_rows + (self._solo is not None)
+        return num_decoding >= self._config.decode_concurrency
+
     def _prefill_step(self) -> None:
         """Prefill up to ``prefill_step_size`` prompt tokens, in arrival order.
 
@@ -525,7 +591,7 @@ class _Worker:
         tokens_left = self._config.prefill_step_size
         while tokens_left > 0:
             if self._prefilling is None:
-                if not self._waiting or self._decoding.is_full:
+                if not self._waiting or self._decode_full:
                     return
                 self._start_prefill(self._waiting.popleft())
             tokens_left -= self._prefill_request(self._prefilling, tokens_left)
@@ -544,13 +610,17 @@ class _Worker:
     def _start_prefill(self, generation: generations.Generation) -> None:
         """Move a waiting request into the prefill, with a cache to fill."""
         self._prefilling = generation
-        prompt_cache, num_cached = self._fetch_cache(generation.request)
+        prompt_cache, mtp_cache, num_cached = self._fetch_cache(generation.request)
         generation.prompt_cache = prompt_cache
+        generation.mtp_cache = mtp_cache
         generation.num_cached = num_cached
         generation.num_prefilled = num_cached
 
-    def _fetch_cache(self, request: protocol.Request) -> tuple[list[Any], int]:
-        """A cache with the longest cached prefix of the prompt, and its length."""
+    def _fetch_cache(
+        self, request: protocol.Request
+    ) -> tuple[list[Any], list[Any] | None, int]:
+        """Caches with the longest cached prefix of the prompt, and its length: the
+        prompt cache, and the MTP cache (None without MTP)."""
         tokens = request.tokens
         # The last token goes to the decode batch.
         earlier_tokens = list(tokens[:-1])
@@ -560,8 +630,18 @@ class _Worker:
         if prompt_cache is None:
             prompt_cache = cache.make_prompt_cache(self._model)
 
+        # An entry is the prompt cache, then the MTP cache if its request had one.
+        num_layers = len(self._model.layers)
+        prompt_cache, mtp_cache = prompt_cache[:num_layers], prompt_cache[num_layers:]
+        if not self._mtp_drafts:
+            mtp_cache = None
+        elif not mtp_cache:
+            # The head then misses the cached prefix: its drafts are worse, but
+            # the main model checks them all the same.
+            mtp_cache = self._model.make_mtp_cache()
+
         num_cached = len(tokens) - 1 - len(rest)
-        return prompt_cache, num_cached
+        return prompt_cache, mtp_cache, num_cached
 
     def _prefill_chunk(
         self, generation: generations.Generation, num_tokens: int
@@ -580,9 +660,16 @@ class _Worker:
         )
 
         chunk = mx.array(request.tokens[start:chunk_end])[None]
-        self._model(chunk, cache=generation.prompt_cache)
+        if generation.mtp_cache is None:
+            self._model(chunk, cache=generation.prompt_cache)
+        else:
+            # The head reads each position with the token after it.
+            next_ids = mx.array(request.tokens[start + 1 : chunk_end + 1])[None]
+            self._model.mtp_prefill(
+                chunk, next_ids, generation.prompt_cache, generation.mtp_cache
+            )
         # Do not wait: the next decode step can queue behind the chunk.
-        mx.async_eval([c.state for c in generation.prompt_cache])
+        mx.async_eval([c.state for c in generation.caches])
         # Each chunk copies the growing cache; free the old copies.
         mx.clear_cache()
 
@@ -597,7 +684,7 @@ class _Worker:
         self, generation: generations.Generation, kind: protocol.CheckpointKind
     ) -> None:
         """Store a copy of the prompt cache at the current prefill position."""
-        checkpoint = copy.deepcopy(generation.prompt_cache)
+        checkpoint = copy.deepcopy(generation.caches)
         self._store_cache(checkpoint, generation.prefilled_tokens, cache_type=kind)
 
     def _store_cache(
@@ -621,12 +708,32 @@ class _Worker:
         )
 
     def _start_decode(self, generation: generations.Generation) -> None:
-        """Move a prefilled request into the decode batch."""
+        """Move a prefilled request into decode: alone with MTP when nothing else
+        decodes or waits and its sampling allows, else into the batch, which then
+        also takes a request decoding alone."""
         sampler, processors = _sampler_and_processors(
             generation.request.params,
             xtc_special_tokens=self._xtc_special_tokens,
         )
 
+        params = generation.request.params
+        alone = (
+            self._decoding.num_rows == 0
+            and self._solo is None
+            and not self._waiting
+            and generation.mtp_cache is not None
+            and mtp.is_eligible(params, processors)
+        )
+        if alone:
+            self._solo = mtp.SoloDecoding(
+                self._model, generation, num_drafts=self._mtp_drafts
+            )
+            self._prefilling = None
+            return
+
+        if self._solo is not None:
+            self._hand_off_solo()
+        generation.mtp_cache = None
         # After the add: if it fails, the request is still in prefill.
         self._decoding.add(generation, sampler=sampler, logits_processors=processors)
         self._prefilling = None
@@ -679,6 +786,10 @@ class _Worker:
         """End a request where it is, and send its last event."""
         if generation is self._prefilling:
             self._prefilling = None
+        elif self._solo is not None and generation is self._solo.generation:
+            # Mid-round, the round stores the cache once it has rewound.
+            if not self._solo.in_round:
+                self._end_solo("ended")
         elif generation in self._decoding:
             # The next step removes its row, and keeps its cache.
             self._decoding.drop(generation)

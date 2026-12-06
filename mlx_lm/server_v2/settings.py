@@ -62,7 +62,13 @@ class EngineConfig:
     prefill_step_size: int = pydantic.Field(512, ge=1)
 
     prompt_cache_size: int = pydantic.Field(10, ge=0)
-    prompt_cache_bytes: int = pydantic.Field(1 << 63, ge=0)
+    # A recurrent model's entries are whole copies, so the count alone does not
+    # bound the memory: a long agent session fills it with large ones.
+    prompt_cache_bytes: int = pydantic.Field(8 << 30, ge=0)
+
+    # Draft tokens per round from the model's MTP head, for a request that
+    # decodes alone; 0 turns it off. Ignored by a model without the head.
+    mtp_drafts: int = pydantic.Field(2, ge=0)
 
 
 class ServerConfig(pydantic.BaseModel):

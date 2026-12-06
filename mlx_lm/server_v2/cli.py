@@ -160,8 +160,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--prompt-cache-bytes",
         type=utils._parse_size,
-        default=1 << 63,
-        help="Maximum size of the prompt cache, e.g. 8GB (default: no limit)",
+        default=8 << 30,
+        help="Maximum size of the prompt cache, e.g. 16GB (default: 8GiB)",
+    )
+    parser.add_argument(
+        "--mtp-drafts",
+        type=int,
+        default=2,
+        help="Draft tokens per round from the model's MTP head when one request "
+        "decodes alone; 0 turns MTP off (default: 2)",
     )
     parser.add_argument(
         "--cache-limit",
@@ -194,6 +201,7 @@ def _engine_config(args: argparse.Namespace) -> settings.EngineConfig:
         prefill_step_size=args.prefill_step_size,
         prompt_cache_size=args.prompt_cache_size,
         prompt_cache_bytes=args.prompt_cache_bytes,
+        mtp_drafts=args.mtp_drafts,
     )
 
 
